@@ -53,7 +53,8 @@ def test_local_preview(simulation):
         return result.json()
 
     assert "Local simulation" in client.get("/").text
-    assert client.get("/api/history").json()["t"]
+    timestamps = client.get("/api/history").json()["t"]
+    assert len(timestamps) > 1 and max(b-a for a,b in zip(timestamps,timestamps[1:])) < 600
     post("/api/power", on=False, hold=True)
     post("/demo/reset")
     expect(power_on=False)
@@ -92,4 +93,26 @@ def test_preview_jump_to_custom_switch_off(simulation):
     client.post("/api/timer", json={"minutes": 30}).raise_for_status()
     client.post("/api/timer", json={"at": "19:00"}).raise_for_status()
     assert client.post("/demo/close").json()["time"].endswith("19:00")
+    expect(power_on=False)
+
+def test_stale_release_cannot_cancel_an_on_timer(simulation):
+    client, expect = simulation
+    client.post("/api/prevention", json={"enabled": False}).raise_for_status()
+    client.post("/api/power", json={"on": False, "hold": True}).raise_for_status()
+    client.post("/api/power", json={"on": True, "hold": True}).raise_for_status()
+    assert client.post("/api/cancel", json={"key": "power"}).status_code == 409
+    client.post("/demo/close").raise_for_status()
+    expect(power_on=False)
+
+
+def test_withdraw_pending_start_while_disconnected(simulation):
+    client, expect = simulation
+    client.post("/api/prevention", json={"enabled": False}).raise_for_status()
+    client.post("/api/power", json={"on": True, "hold": True}).raise_for_status()
+    assert client.post("/api/stop-pending").status_code == 409
+    client.post("/demo/connection").raise_for_status()
+    result = client.post("/api/stop-pending")
+    assert result.json()["holds"]["shutdown"]
+    client.post("/demo/close").raise_for_status()
+    client.post("/demo/connection").raise_for_status()
     expect(power_on=False)

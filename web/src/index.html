@@ -72,6 +72,7 @@
       <div class="holdrow" id="tempRow" hidden><span id="tempText"></span><button id="endTemp" aria-label="Cancel temperature hold">Cancel</button></div>
       <div id="warning"></div>
     </div>
+    <button id="stopPending" hidden>Cancel pending start</button>
     <button id="keepOff" hidden>Keep off until 6 pm</button>
     <details>
       <summary id="rulesTitle">Office settings</summary>
@@ -149,19 +150,23 @@ function renderHolds(){
     b.disabled=busy||h.now+Number(b.dataset.minutes)*60>h.latest_off;
   });
   const defaultTime=h.evening?(h.latest_off-h.now<=3600?'midnight':'one hour from switch-on'):'6 pm';
-  $('hint').textContent=h.power?'Shared switch-off timer':h.shutdown?'Switching off now…':
+  $('hint').textContent=h.power?'Shared switch-off timer':h.shutdown?'Switch-off pending':
+    st.power_on&&h.desired_power==null?'Running without a switch-off timer.':
     (h.prevent?'Automatic starts blocked. ':'')+'Default switch-off · '+defaultTime;
   $('powerRow').hidden=h.power==null||(!h.power&&h.prevent);
   $('powerText').textContent=(h.power?'Switches off at ':'Keeping off until ')+(h.power_until===h.latest_off?'midnight':until(h.power_until));
   $('releaseOff').hidden=h.power!==false||h.prevent;
   $('tempRow').hidden=h.temp==null;
   $('tempText').textContent=h.temp+'°C until '+until(h.temp_until)+(!st.power_on?' · When on':'');
+  $('stopPending').hidden=busy||!h.power||(st.connected&&st.power_on);
+  $('stopPending').textContent=st.connected?'Cancel pending start':'Switch off on reconnect';
   $('keepOff').hidden=!st.connected||h.prevent||h.evening||st.power_on||h.power===false;
   const mismatch=h.desired_power!=null&&h.desired_power!==st.power_on;
   const adjusting=st.power_on&&st.start_target!=null&&st.start_target!==st.setpoint;
+  const retryKey=h.shutdown?'shutdown':mismatch?'power':'temp';
   $('warning').textContent=!st.connected||busy?'':mismatch||adjusting?
-    h.paused.length?'Repeated changes detected. Retrying within 10 minutes.':
-    mismatch?(h.desired_power?'Restoring power…':'External start detected. Switching off…'):
+    h.paused.includes(retryKey)?'Repeated changes detected. Retrying within 10 minutes.':
+    mismatch?(h.desired_power?'Restoring power…':'Switching off…'):
     'Restoring '+st.start_target+'°C…':'';
   const limits=[h.ceiling!=null?'Heat ≤ '+h.ceiling+'°C':'',h.floor!=null?'Cool ≥ '+h.floor+'°C':''].filter(Boolean);
   $('rulesTitle').textContent=['Office settings',...limits].join(' · ');
@@ -208,7 +213,10 @@ async function send(path,body,optimistic){
   if(!st||(!st.connected&&optimistic))return;
   busy=true;Object.assign(st,optimistic);render();status('Sending…');
   try{st=await API.post(path,body);status('')}
-  catch(e){status(`Couldn't reach the aircon: ${e.message}`,true);poll(true)}
+  catch(e){
+    status(`Couldn't confirm the change: ${e.message}`,true);
+    try{st=await API.status()}catch{st={connected:false}}
+  }
   finally{busy=false;render()}
 }
 function showTimer(open){
@@ -234,10 +242,14 @@ $('editTimer').onclick=()=>showTimer($('timer').hidden);
 $('timer').onsubmit=e=>{e.preventDefault();updateTimer({at:$('offTime').value})};
 document.querySelectorAll('[data-minutes]').forEach(b=>b.onclick=()=>updateTimer({minutes:+b.dataset.minutes}));
 $('releaseOff').onclick=()=>send('/api/cancel',{key:'power'});
-$('endTemp').onclick=()=>send('/api/cancel',{key:'temp'});
+$('endTemp').onclick=()=>{
+  clearTimeout(sendTimer);pending=null;
+  send('/api/cancel',{key:'temp'});
+};
 $('prevent').onchange=e=>send('/api/prevention',{enabled:e.target.checked});
 $('floor').onchange=e=>send('/api/cooling',{floor:e.target.value?+e.target.value:null});
 $('ceiling').onchange=e=>send('/api/heating',{ceiling:e.target.value?+e.target.value:null});
+$('stopPending').onclick=()=>send('/api/stop-pending',{});
 $('keepOff').onclick=()=>setPower(false);
 const setPower=on=>send('/api/power',{on,hold:true},{power_on:on});
 const setMode=id=>send('/api/mode',{mode:id},{mode_id:id,power_on:st&&st.power_on});

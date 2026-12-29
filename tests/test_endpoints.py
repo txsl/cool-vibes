@@ -127,3 +127,45 @@ def test_shared_holds(client, monkeypatch):
     assert client.post("/api/heating", json={"ceiling": None}).json()["holds"]["ceiling"] is None
     assert client.post("/api/prevention", json={"enabled": True}).json()["holds"]["prevent"] is True
     assert client.post("/api/prevention", json={"enabled": False}).json()["holds"]["prevent"] is False
+
+
+def test_storage_failure_does_not_issue_unmanaged_commands(client):
+    client.post("/api/prevention", json={"enabled": False}).raise_for_status()
+    client.store.db.execute("PRAGMA query_only = ON")
+    for path, body in [("power", {"on": True}), ("setpoint", {"temp": 20})]:
+        response = client.post("/api/" + path, json={**body, "hold": True})
+        assert response.status_code == 503
+    assert not client.ctrl.calls
+
+
+def test_cancel_during_initial_setpoint_write(client):
+    client.ctrl.latest.update(mode_id=4, power_on=False, setpoint=23)
+    async def cancel_during_write(temp):
+        client.app.state.holds.save(power=None, shutdown=True)
+    client.ctrl.set_setpoint = cancel_during_write
+    result = client.post("/api/power", json={"on": True, "hold": True})
+    assert result.json()["holds"]["shutdown"]
+    assert ("power", True) not in client.ctrl.calls
+
+
+def test_cancel_during_bluetooth_discovery_sends_no_power_packet(tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    controller = d.Controller("test")
+    store = d.HistoryStore(str(tmp_path / "test.db"))
+    try:
+        now = 1798542000
+        holds = d.build_app(controller, store, clock=lambda: now).state.holds
+        holds.manual(now, "power", True)
+        assert controller.allow_start()
+
+        async def connect():
+            holds.save(power=None, shutdown=True)
+            controller.client = AsyncMock()
+
+        controller.ensure_connected = connect
+        asyncio.run(controller.set_power(True))
+        controller.client.write_gatt_char.assert_not_awaited()
+    finally:
+        store.close()

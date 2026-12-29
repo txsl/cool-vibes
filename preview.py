@@ -54,8 +54,9 @@ class SimulatedUnit:
 def demo():
     unit = SimulatedUnit()
     store = server.HistoryStore(":memory:")
-    for i in range(144):
-        store.insert_sample(int(time.time()) - (144-i)*600, {
+    for sample in range(288):
+        i = sample / 2
+        store.insert_sample(int(time.time()) - (288-sample)*300, {
             **unit.latest, "power_on": 18 <= i < 60 or i >= 116,
             "room_temp": round(21 + 1.5*math.sin((i-23)/17), 1)})
     panel = Path(__file__).with_name("web").joinpath("preview.html").read_text()

@@ -1,6 +1,7 @@
 """Shared, London-time overrides for the office controller."""
 import json
 import logging
+import sqlite3
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -23,26 +24,38 @@ class Holds:
             for key in self.data.keys() & saved.keys():
                 if key not in ("power", "temp") or key + "_until" in saved:
                     self.data[key] = saved[key]
+        self.dirty = False
         self.attempts = {"power": [], "temp": [], "shutdown": []}
 
-    def save(self, **changes):
-        if any(self.data[k] != v for k, v in changes.items()):
-            updated = {**self.data, **changes}
+    def save(self, *, automatic=False, **changes):
+        updated = {**self.data, **changes}
+        if not self.dirty and updated == self.data:
+            return
+        try:
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO preferences VALUES (1,?)",
                                 (json.dumps(updated),))
-            self.data = updated
+        except sqlite3.Error:
+            if not automatic:
+                raise
+            # A full disk must not leave the AC running. Retry on the next poll.
+            if not self.dirty:
+                log.exception("Could not persist timer expiry")
+            self.dirty = True
+        else:
+            self.dirty = False
+        self.data = updated
 
     def state(self, now):
         local = datetime.fromtimestamp(now, LONDON)
         if self.data["power"] is not None and now >= self.data["power_until"]:
-            self.save(shutdown=self.data["power"] and now < self.data["power_until"] + 6*3600,
+            self.save(automatic=True, shutdown=self.data["power"] and now < self.data["power_until"] + 6*3600,
                       power=None)
             self.attempts["power"].clear()
         if self.data["shutdown"] and now >= self.data["power_until"] + 6*3600:
-            self.save(shutdown=False)
+            self.save(automatic=True, shutdown=False)
         if self.data["temp"] is not None and now >= self.data["temp_until"]:
-            self.save(temp=None)
+            self.save(automatic=True, temp=None)
             self.attempts["temp"].clear()
         power = self.data["power"]
         if self.data["shutdown"] or (power is None and self.data["prevent"]):
@@ -116,12 +129,14 @@ class Holds:
 
     async def enforce(self, controller, status, now):
         """Use only a fresh poll. Correct one mismatch, then verify on the next poll."""
+        if self.dirty:
+            self.save(automatic=True)
         s = self.state(now)
         if not status.get("connected") or status.get("power_on") is None:
             return
         power = s["desired_power"]
         if s["shutdown"] and not status["power_on"]:
-            self.save(shutdown=False)
+            self.save(automatic=True, shutdown=False)
             self.attempts["shutdown"].clear()
             return
 

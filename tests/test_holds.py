@@ -169,3 +169,13 @@ def test_extend_daytime_timer_until_evening_or_midnight(holds, month):
     midnight = at(0, 30, month)
     assert holds.state(midnight-1)["power"] is True
     assert poll(holds, midnight) == [("set_power", False)]
+
+
+def test_expiry_survives_read_only_database(holds):
+    holds.manual(at(17), "power", True)
+    holds.db.execute("PRAGMA query_only = ON")
+    assert poll(holds, at(18)) == [("set_power", False)]
+    assert holds.state(at(18))["shutdown"]
+    holds.db.execute("PRAGMA query_only = OFF")
+    assert not poll(holds, at(18), power_on=False)
+    assert Holds(holds.db).data["power"] is None

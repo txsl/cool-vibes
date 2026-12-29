@@ -130,6 +130,7 @@ FILTER_INTERVAL = 300  # seconds between (slow) clean-filter reads; it changes r
 class Controller:
     def __init__(self, address: str):
         self.address = address
+        self.allow_start = None
         self.client = None
         self.lock = asyncio.Lock()
         self.reasm = Reassembler()
@@ -170,10 +171,14 @@ class Controller:
         self.connected = False
         log.warning("BLE link dropped; will reconnect on next request.")
 
-    async def request(self, cmd_id: int, args=None, timeout=6.0) -> dict:
+    async def request(self, cmd_id: int, args=None, timeout=6.0, *, should_send=None) -> dict:
         """Send a command/query and return the parsed response objects."""
         async with self.lock:
             await self.ensure_connected()
+            # A timer may have expired or been cancelled during discovery.
+            if should_send is not None and not should_send():
+                log.info("Skipped a stale power-on command")
+                return {}
             loop = asyncio.get_event_loop()
             fut = loop.create_future()
             self.pending[cmd_id] = fut
@@ -268,7 +273,8 @@ class Controller:
 
     # ---- writes ------------------------------------------------------------
     async def set_power(self, on: bool):
-        await self.request(CMD_SET_POWER, [(0x20, bytes([1 if on else 0]))])
+        await self.request(CMD_SET_POWER, [(0x20, bytes([1 if on else 0]))],
+                           should_send=self.allow_start if on else None)
 
     async def set_mode(self, mode_id: int):
         await self.request(CMD_SET_MODE, [(0x20, bytes([mode_id]))])
@@ -418,6 +424,7 @@ def build_app(controller: "Controller", store: "HistoryStore", *, clock=None, pa
 
     clock = clock or (lambda: time.time())
     holds = app.state.holds = Holds(store.db)
+    controller.allow_start = lambda: holds.state(clock())["desired_power"] is not False
     # Serialize a full read/decision/write cycle with each manual change.
     lock = asyncio.Lock()
 
@@ -471,17 +478,35 @@ def build_app(controller: "Controller", store: "HistoryStore", *, clock=None, pa
 
     @app.post("/api/timer")
     async def timer(body: TimerBody):
-        async with lock:
-            try:
-                holds.set_timer(clock(), minutes=body.minutes, at=body.at)
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from exc
-            return snapshot(controller.latest)
+        # A timer edit has no awaits or Bluetooth calls. Apply it on this event
+        # loop even while refresh() holds the device lock during a reconnect.
+        try:
+            holds.set_timer(clock(), minutes=body.minutes, at=body.at)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return snapshot(controller.latest)
+
+    @app.post("/api/stop-pending")
+    async def stop_pending():
+        # Withdraw a requested start even while a Bluetooth reconnect is in flight.
+        # Preserve the original deadline for the shutdown retry window.
+        now = clock()
+        if holds.state(now)["power"] is not True or (
+            controller.latest.get("connected") and controller.latest.get("power_on")
+        ):
+            raise HTTPException(409, "No pending start")
+        holds.save(power=None, shutdown=True)
+        holds.attempts["shutdown"].clear()
+        return snapshot(controller.latest)
 
     @app.post("/api/cancel")
     async def cancel(body: CancelBody):
         async with lock:
-            holds.manual(clock(), body.key, None)
+            now = clock()
+            state = holds.state(now)
+            if body.key == "power" and state["power"] is not False:
+                raise HTTPException(409, "The off hold has ended")
+            holds.manual(now, body.key, None)
             return snapshot(controller.latest)
 
     @app.post("/api/heating")
@@ -532,13 +557,22 @@ def build_app(controller: "Controller", store: "HistoryStore", *, clock=None, pa
             if not body.hold and (state["power"] is not None or
                                   (body.on and state["desired_power"] is False)):
                 raise HTTPException(409, "Office hold active")
+            if body.hold:
+                # Persist intent before touching BLE. If the write times out the
+                # next fresh poll can still reconcile the requested state.
+                try:
+                    holds.manual(now, "power", body.on)
+                except sqlite3.Error as exc:
+                    raise HTTPException(503, "Power change not saved") from exc
             if body.on:
                 target = holds.target(state, controller.latest)
                 if target is not None and target != controller.latest["setpoint"]:
                     await controller.set_setpoint(target)
+                # A slow setpoint write may span cancellation or timer expiry.
+                latest = holds.state(clock())
+                if (body.hold and latest["power"] is not True) or latest["desired_power"] is False:
+                    return snapshot(await controller.refresh())
             await controller.set_power(body.on)
-            if body.hold:
-                holds.manual(now, "power", body.on)
             return snapshot(await controller.refresh())
 
     @app.post("/api/mode")
@@ -565,9 +599,11 @@ def build_app(controller: "Controller", store: "HistoryStore", *, clock=None, pa
                 s = controller.latest
                 if not s.get("connected") or not s["min_setpoint"] <= round_setpoint(body.temp) <= s["max_setpoint"]:
                     raise HTTPException(400, "Target outside current controller range")
+                try:
+                    holds.manual(now, "temp", round_setpoint(body.temp))
+                except sqlite3.Error as exc:
+                    raise HTTPException(503, "Temperature change not saved") from exc
             await controller.set_setpoint(body.temp)
-            if body.hold:
-                holds.manual(now, "temp", round_setpoint(body.temp))
             return snapshot(await controller.refresh())
 
     @app.post("/api/fan")
