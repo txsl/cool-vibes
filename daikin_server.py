@@ -40,6 +40,9 @@ import os
 import socket
 import sqlite3
 import time
+from typing import Literal
+
+from holds import Holds
 from logging.handlers import TimedRotatingFileHandler
 
 from madoka_protocol import (
@@ -190,7 +193,9 @@ class Controller:
         sensor = await self.request(CMD_GET_SENSOR)
         fan = await self.request(CMD_GET_FAN)
 
-        mode_id = mode.get(0x20, b"\x02")[0]
+        if not power.get(0x20) or not mode.get(0x20):
+            raise ValueError("Incomplete power or mode reading")
+        mode_id = mode[0x20][0]
         is_heat = mode_id == MODE_HEAT
         cool_sp = temp_from_bytes(setp[0x20]) if 0x20 in setp else None
         heat_sp = temp_from_bytes(setp[0x21]) if 0x21 in setp else None
@@ -213,7 +218,7 @@ class Controller:
 
         return {
             "connected": True,
-            "power_on": bool(power.get(0x20, b"\x00")[0]),
+            "power_on": bool(power[0x20][0]),
             "mode_id": mode_id,
             "mode": MODE_NAMES.get(mode_id, f"#{mode_id}"),
             "setpoint": heat_sp if is_heat else cool_sp,
@@ -364,7 +369,7 @@ class HistoryStore:
         self.db.close()
 
 
-async def run_poller(controller: "Controller", store: "HistoryStore"):
+async def run_poller(controller: "Controller", store: "HistoryStore", holds, lock, clock):
     """The single background reader. Refreshes the cache every POLL_INTERVAL and
     appends a sample to the store every LOG_INTERVAL or whenever state changes."""
     last_key = None
@@ -372,7 +377,12 @@ async def run_poller(controller: "Controller", store: "HistoryStore"):
     last_filter = 0.0
     while True:
         try:
-            s = await controller.refresh()
+            async with lock:
+                s = await controller.refresh()
+                try:
+                    await holds.enforce(controller, s, clock())
+                except Exception:
+                    log.exception("Automatic correction failed")
             if s.get("connected"):
                 now = time.time()
                 if not controller.device_info:
@@ -399,20 +409,48 @@ async def run_poller(controller: "Controller", store: "HistoryStore"):
 # ----------------------------------------------------------------------------
 # Web app
 # ----------------------------------------------------------------------------
-def build_app(controller: "Controller", store: "HistoryStore"):
+def build_app(controller: "Controller", store: "HistoryStore", *, clock=None, page=None):
     from fastapi import FastAPI, HTTPException
     from fastapi.responses import HTMLResponse, JSONResponse
     from pydantic import BaseModel
 
     app = FastAPI(title="Office Aircon")
 
+    clock = clock or (lambda: time.time())
+    holds = app.state.holds = Holds(store.db)
+    # Serialize a full read/decision/write cycle with each manual change.
+    lock = asyncio.Lock()
+
+    def snapshot(status):
+        state = holds.state(clock())
+        return JSONResponse({**status, "holds": state,
+                             "start_target": holds.target(state, status)})
+
+    class TimerBody(BaseModel):
+        minutes: int | None = None
+        at: str | None = None
+
+    class CancelBody(BaseModel):
+        key: Literal["power", "temp"]
+
+    class HeatingBody(BaseModel):
+        ceiling: int | None
+
+    class CoolingBody(BaseModel):
+        floor: int | None
+
+    class PreventionBody(BaseModel):
+        enabled: bool
+
     class PowerBody(BaseModel):
+        hold: bool = False
         on: bool
 
     class ModeBody(BaseModel):
         mode: int
 
     class SetpointBody(BaseModel):
+        hold: bool = False
         temp: float
 
     class FanBody(BaseModel):
@@ -420,7 +458,7 @@ def build_app(controller: "Controller", store: "HistoryStore"):
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
-        return HTMLResponse(PAGE)
+        return HTMLResponse(page or PAGE)
 
     @app.get("/history", response_class=HTMLResponse)
     async def history_page():
@@ -429,7 +467,47 @@ def build_app(controller: "Controller", store: "HistoryStore"):
     @app.get("/api/status")
     async def status():
         # Served from the poller's cache - no BLE read per request.
-        return JSONResponse(controller.latest)
+        return snapshot(controller.latest)
+
+    @app.post("/api/timer")
+    async def timer(body: TimerBody):
+        async with lock:
+            try:
+                holds.set_timer(clock(), minutes=body.minutes, at=body.at)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            return snapshot(controller.latest)
+
+    @app.post("/api/cancel")
+    async def cancel(body: CancelBody):
+        async with lock:
+            holds.manual(clock(), body.key, None)
+            return snapshot(controller.latest)
+
+    @app.post("/api/heating")
+    async def heating(body: HeatingBody):
+        if body.ceiling is not None and not 16 <= body.ceiling <= 32:
+            raise HTTPException(400, "invalid heating ceiling")
+        async with lock:
+            holds.save(ceiling=body.ceiling)
+            holds.attempts["temp"].clear()
+            return snapshot(controller.latest)
+
+    @app.post("/api/cooling")
+    async def cooling(body: CoolingBody):
+        if body.floor is not None and not 16 <= body.floor <= 32:
+            raise HTTPException(400, "invalid cooling minimum")
+        async with lock:
+            holds.save(floor=body.floor)
+            holds.attempts["temp"].clear()
+            return snapshot(controller.latest)
+
+    @app.post("/api/prevention")
+    async def prevention(body: PreventionBody):
+        async with lock:
+            holds.save(prevent=body.enabled)
+            holds.attempts["power"].clear()
+            return snapshot(controller.latest)
 
     @app.get("/api/history")
     async def history(hours: float = 24.0):
@@ -448,15 +526,28 @@ def build_app(controller: "Controller", store: "HistoryStore"):
 
     @app.post("/api/power")
     async def power(body: PowerBody):
-        await controller.set_power(body.on)
-        return JSONResponse(await controller.refresh())
+        async with lock:
+            now = clock()
+            state = holds.state(now)
+            if not body.hold and (state["power"] is not None or
+                                  (body.on and state["desired_power"] is False)):
+                raise HTTPException(409, "Office hold active")
+            if body.on:
+                target = holds.target(state, controller.latest)
+                if target is not None and target != controller.latest["setpoint"]:
+                    await controller.set_setpoint(target)
+            await controller.set_power(body.on)
+            if body.hold:
+                holds.manual(now, "power", body.on)
+            return snapshot(await controller.refresh())
 
     @app.post("/api/mode")
     async def mode(body: ModeBody):
         if body.mode not in MODE_NAMES:
             raise HTTPException(400, "invalid mode")
-        await controller.set_mode(body.mode)
-        return JSONResponse(await controller.refresh())
+        async with lock:
+            await controller.set_mode(body.mode)
+            return snapshot(await controller.refresh())
 
     @app.post("/api/setpoint")
     async def setpoint(body: SetpointBody):
@@ -466,21 +557,32 @@ def build_app(controller: "Controller", store: "HistoryStore"):
         # accept, so this just rejects obviously-bogus values.
         if not (SETPOINT_HARD_MIN <= body.temp <= SETPOINT_HARD_MAX):
             raise HTTPException(400, f"temp out of range ({SETPOINT_HARD_MIN:.0f}-{SETPOINT_HARD_MAX:.0f}C)")
-        await controller.set_setpoint(body.temp)
-        return JSONResponse(await controller.refresh())
+        async with lock:
+            now = clock()
+            if not body.hold and holds.state(now)["temp"] is not None:
+                raise HTTPException(409, "Office hold active")
+            if body.hold:
+                s = controller.latest
+                if not s.get("connected") or not s["min_setpoint"] <= round_setpoint(body.temp) <= s["max_setpoint"]:
+                    raise HTTPException(400, "Target outside current controller range")
+            await controller.set_setpoint(body.temp)
+            if body.hold:
+                holds.manual(now, "temp", round_setpoint(body.temp))
+            return snapshot(await controller.refresh())
 
     @app.post("/api/fan")
     async def fan(body: FanBody):
         if not (1 <= body.speed <= 5):
             raise HTTPException(400, "invalid fan speed")
-        await controller.set_fan(body.speed)
-        return JSONResponse(await controller.refresh())
+        async with lock:
+            await controller.set_fan(body.speed)
+            return snapshot(await controller.refresh())
 
     poller_task = {}
 
     @app.on_event("startup")
     async def _startup():
-        poller_task["t"] = asyncio.create_task(run_poller(controller, store))
+        poller_task["t"] = asyncio.create_task(run_poller(controller, store, holds, lock, clock))
         log.info("Background poller started (poll every %ds, log every %ds).",
                  POLL_INTERVAL, LOG_INTERVAL)
 

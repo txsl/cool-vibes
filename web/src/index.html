@@ -11,6 +11,27 @@
 .filter{display:none;margin-top:14px;padding:9px 12px;border-radius:12px;background:var(--warn-bg);color:var(--warn-ink);font-size:13px;font-weight:500;text-align:center}
 .filter.show{display:block}
 .offline .ctl{opacity:.55;pointer-events:none}
+.schedule{border-top:1px solid var(--well);margin-top:16px;padding-top:12px;color:var(--ink2);font-size:13px}
+.schedule summary,.schedule button{color:var(--link);cursor:pointer;font-weight:600}
+.schedule button{background:none;border:0;padding:7px 0}
+.schedule summary{padding:9px 0 2px}
+.schedule select{background:var(--chip);color:var(--ink);font:inherit;border:1px solid var(--track);border-radius:8px;padding:6px}
+.schedule label,.holdrow:not([hidden]){display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px}
+.holdrow{border-radius:10px;padding:2px 12px;background:var(--well);color:var(--ink);font-weight:500}
+.schedule input[type=checkbox]{width:18px;height:18px;accent-color:var(--link)}
+#powerRow{flex-wrap:wrap}
+#powerText{margin-right:auto}
+#timer{margin-top:6px;border:1px solid var(--track);border-radius:12px;padding:12px}
+#timer .choices{display:flex;gap:6px;margin:8px 0}
+#timer button,#timer input{border:0;border-radius:8px;background:var(--well);padding:8px}
+#timer input{font:inherit;color:var(--ink)}
+#timer .choices button{flex:1}
+#timer button:disabled{opacity:.45;cursor:default}
+#timer .custom{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#timer .custom label{margin:0}
+#timer #saveTimer{background:var(--link);color:var(--chip)}
+#timerError{color:var(--danger)}
+#warning{color:var(--danger)}
 </style>
 </head>
 <body>
@@ -30,6 +51,37 @@
   </div>
   <div class="seg ctl" id="modes"><div class="pill" id="pill"></div></div>
   <div class="fan ctl"><span class="l">Fan</span><div class="opts" id="fans"></div></div>
+  <section class="schedule" id="schedule" hidden aria-label="Office settings">
+    <div id="hint"></div>
+    <div aria-live="polite">
+      <div class="holdrow" id="powerRow" hidden><span id="powerText"></span><button id="editTimer" aria-expanded="false" aria-controls="timer">Change</button><button id="releaseOff" hidden>Release off hold</button></div>
+      <form id="timer" hidden>
+        <div id="timerHint"></div>
+        <div class="choices">
+          <button type="button" data-minutes="15">15 min</button>
+          <button type="button" data-minutes="30">30 min</button>
+          <button type="button" data-minutes="60">1 hour</button>
+          <button type="button" data-minutes="120">2 hours</button>
+        </div>
+        <div class="custom">
+          <label>Off at <input id="offTime" type="time" required></label>
+          <button id="saveTimer">Set time</button>
+        </div>
+        <div role="alert" id="timerError"></div>
+      </form>
+      <div class="holdrow" id="tempRow" hidden><span id="tempText"></span><button id="endTemp" aria-label="Cancel temperature hold">Cancel</button></div>
+      <div id="warning"></div>
+    </div>
+    <button id="keepOff" hidden>Keep off until 6 pm</button>
+    <details>
+      <summary id="rulesTitle">Office settings</summary>
+      <label>Prevent automatic starts<input id="prevent" type="checkbox"></label>
+      <p>Only the power switch on this page can keep the unit on. Starts from the wall or another system will be reversed.</p>
+      <label>Maximum heating target <select id="ceiling"><option value="">No limit</option></select></label>
+      <label>Minimum cooling target <select id="floor"><option value="">No limit</option></select></label>
+      <p>Each limit applies only in its own mode. Cool Vibes never switches modes automatically. Your chosen temperature takes priority until it expires.</p>
+    </details>
+  </section>
   <div class="filter" id="filter">Filter needs cleaning</div>
 </main>
 <div class="statusline" id="statusline"></div>
@@ -84,13 +136,49 @@ drawArcFrame();
 $('modes').insertAdjacentHTML('beforeend',MODES.map(m=>`<button data-id="${m.id}">${ICON[m.k]}<span>${m.n}</span></button>`).join(''));
 $('fans').innerHTML=FANS.map(f=>`<button data-id="${f.id}">${f.n}</button>`).join('');
 
+for(const id of ['ceiling','floor'])for(let t=16;t<=32;t++)$(id).add(new Option(t+'°C',t));
+function renderHolds(){
+  const h=st?.holds;
+  $('schedule').hidden=!h;
+  if(!h)return;
+  const until=t=>new Date(t*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/London'});
+  $('editTimer').hidden=!h.power;
+  if(!h.power)showTimer(false);
+  $('timerHint').textContent='London time · '+until(h.now)+' now · Latest midnight (00:00)';
+  document.querySelectorAll('[data-minutes]').forEach(b=>{
+    b.disabled=busy||h.now+Number(b.dataset.minutes)*60>h.latest_off;
+  });
+  const defaultTime=h.evening?(h.latest_off-h.now<=3600?'midnight':'one hour from switch-on'):'6 pm';
+  $('hint').textContent=h.power?'Shared switch-off timer':h.shutdown?'Switching off now…':
+    (h.prevent?'Automatic starts blocked. ':'')+'Default switch-off · '+defaultTime;
+  $('powerRow').hidden=h.power==null||(!h.power&&h.prevent);
+  $('powerText').textContent=(h.power?'Switches off at ':'Keeping off until ')+(h.power_until===h.latest_off?'midnight':until(h.power_until));
+  $('releaseOff').hidden=h.power!==false||h.prevent;
+  $('tempRow').hidden=h.temp==null;
+  $('tempText').textContent=h.temp+'°C until '+until(h.temp_until)+(!st.power_on?' · When on':'');
+  $('keepOff').hidden=!st.connected||h.prevent||h.evening||st.power_on||h.power===false;
+  const mismatch=h.desired_power!=null&&h.desired_power!==st.power_on;
+  const adjusting=st.power_on&&st.start_target!=null&&st.start_target!==st.setpoint;
+  $('warning').textContent=!st.connected||busy?'':mismatch||adjusting?
+    h.paused.length?'Repeated changes detected. Retrying within 10 minutes.':
+    mismatch?(h.desired_power?'Restoring power…':'External start detected. Switching off…'):
+    'Restoring '+st.start_target+'°C…':'';
+  const limits=[h.ceiling!=null?'Heat ≤ '+h.ceiling+'°C':'',h.floor!=null?'Cool ≥ '+h.floor+'°C':''].filter(Boolean);
+  $('rulesTitle').textContent=['Office settings',...limits].join(' · ');
+  $('floor').value=h.floor??'';
+  $('ceiling').value=h.ceiling??'';
+  $('prevent').checked=h.prevent;
+  $('prevent').parentElement.nextElementSibling.hidden=!h.prevent;
+}
+function displayTarget(){return st.power_on?st.setpoint:(st.start_target??st.setpoint)}
 function render(){
+  renderHolds();
   const card=$('card');
   if(!st||!st.connected){card.classList.add('offline');$('sub').textContent='Controller offline, reconnecting…';return}
   card.classList.remove('offline');
   if(st.min_setpoint!=null&&st.max_setpoint!=null&&(st.min_setpoint!==MIN||st.max_setpoint!==MAX)){MIN=st.min_setpoint;MAX=st.max_setpoint;drawArcFrame()}
   const m=modeOf(st.mode_id),on=!!st.power_on,acc=m.a[isDark()?1:0];
-  const sp=pending??st.setpoint, room=st.room_temp;
+  const sp=pending??displayTarget(), room=st.room_temp;
   card.style.setProperty('--accent',acc);card.classList.toggle('is-off',!on);
   const show=usesSet(m)&&sp!=null;
   const hasRoom=room!=null, lo=hasRoom?Math.min(room,sp):sp, hi=hasRoom?Math.max(room,sp):sp;
@@ -101,7 +189,7 @@ function render(){
   if(show){const[hx,hy]=pt(sp);for(const id of ['hdl','hdlCore']){$(id).setAttribute('cx',hx);$(id).setAttribute('cy',hy)}}
   for(const id of ['hdl','hdlCore'])$(id).style.opacity=show?1:0;
   $('hdlCore').setAttribute('fill',on?acc:'var(--idle)');
-  $('cap').textContent=on?m.cap:'Off';
+  $('cap').textContent=on?m.cap:show?'When switched on':'Off';
   $('t').innerHTML=show?`${Math.round(sp)}<sup>°</sup>`:'—';
   $('s').textContent=hasRoom?`Room ${room}°`:'';
   const fan=FANS.find(f=>f.id===st.fan_id);
@@ -117,36 +205,63 @@ function render(){
 function status(msg,isErr){const e=$('statusline');e.textContent=msg||'';e.classList.toggle('err',!!isErr)}
 
 async function send(path,body,optimistic){
-  if(!st||!st.connected)return;
-  Object.assign(st,optimistic);render();
-  busy=true;status('Sending…');
+  if(!st||(!st.connected&&optimistic))return;
+  busy=true;Object.assign(st,optimistic);render();status('Sending…');
   try{st=await API.post(path,body);status('')}
   catch(e){status(`Couldn't reach the aircon: ${e.message}`,true);poll(true)}
   finally{busy=false;render()}
 }
-const setPower=on=>send('/api/power',{on},{power_on:on});
+function showTimer(open){
+  $('timer').hidden=!open;
+  $('editTimer').setAttribute('aria-expanded',open);
+  $('editTimer').textContent=open?'Close':'Change';
+  $('timerError').textContent='';
+  if(open)$('offTime').value=new Date(st.holds.power_until*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/London'});
+}
+async function updateTimer(body){
+  if(busy)return;
+  busy=true;render();
+  try{
+    st=await API.post('/api/timer',body);
+    showTimer(false);
+  }catch(e){
+    let msg='Could not change the timer. Please try again.';
+    try{msg=JSON.parse(e.message).detail||msg}catch{}
+    $('timerError').textContent=msg;
+  }finally{busy=false;render()}
+}
+$('editTimer').onclick=()=>showTimer($('timer').hidden);
+$('timer').onsubmit=e=>{e.preventDefault();updateTimer({at:$('offTime').value})};
+document.querySelectorAll('[data-minutes]').forEach(b=>b.onclick=()=>updateTimer({minutes:+b.dataset.minutes}));
+$('releaseOff').onclick=()=>send('/api/cancel',{key:'power'});
+$('endTemp').onclick=()=>send('/api/cancel',{key:'temp'});
+$('prevent').onchange=e=>send('/api/prevention',{enabled:e.target.checked});
+$('floor').onchange=e=>send('/api/cooling',{floor:e.target.value?+e.target.value:null});
+$('ceiling').onchange=e=>send('/api/heating',{ceiling:e.target.value?+e.target.value:null});
+$('keepOff').onclick=()=>setPower(false);
+const setPower=on=>send('/api/power',{on,hold:true},{power_on:on});
 const setMode=id=>send('/api/mode',{mode:id},{mode_id:id,power_on:st&&st.power_on});
 const setFan=id=>send('/api/fan',{speed:id},{fan_id:id});
 // Coalesce rapid +/- taps and drags into one setpoint write.
 function nudgeSet(v,immediate){
   if(!st)return; v=Math.max(MIN,Math.min(MAX,Math.round(v)));
   pending=v;render();clearTimeout(sendTimer);
-  sendTimer=setTimeout(async()=>{const t=pending;await send('/api/setpoint',{temp:t},{setpoint:t});if(pending===t)pending=null;render()},immediate?0:450);
+  sendTimer=setTimeout(async()=>{const t=pending;await send('/api/setpoint',{temp:t,hold:true},{setpoint:t});if(pending===t)pending=null;render()},immediate?0:450);
 }
 
 $('pow').onclick=()=>st&&setPower(!st.power_on);
 $('modes').onclick=e=>{const b=e.target.closest('button');if(b)setMode(+b.dataset.id)};
 $('fans').onclick=e=>{const b=e.target.closest('button');if(b)setFan(+b.dataset.id)};
-$('up').onclick=()=>st&&nudgeSet((pending??st.setpoint)+1);
-$('dn').onclick=()=>st&&nudgeSet((pending??st.setpoint)-1);
+$('up').onclick=()=>st&&nudgeSet((pending??displayTarget())+1);
+$('dn').onclick=()=>st&&nudgeSet((pending??displayTarget())-1);
 const arc=$('arc');
 const valAt=e=>{const r=svg.getBoundingClientRect(),sc=320/r.width,x=(e.clientX-r.left)*sc-CX,y=CY-(e.clientY-r.top)*sc;
   return MIN+(1-Math.atan2(Math.max(y,0),x)/Math.PI)*(MAX-MIN)};
 let drag=false;
 arc.addEventListener('pointerdown',e=>{if(!st||!usesSet(modeOf(st.mode_id)))return;drag=true;arc.setPointerCapture(e.pointerId);pending=Math.round(valAt(e));render()});
 arc.addEventListener('pointermove',e=>{if(!drag)return;const v=Math.max(MIN,Math.min(MAX,Math.round(valAt(e))));if(v!==pending){pending=v;render()}});
-arc.addEventListener('pointerup',()=>{if(!drag)return;drag=false;if(pending!=null&&pending!==st.setpoint)nudgeSet(pending,true);else{pending=null;render()}});
-arc.addEventListener('keydown',e=>{const k={ArrowUp:1,ArrowRight:1,ArrowDown:-1,ArrowLeft:-1}[e.key];if(k&&st){e.preventDefault();nudgeSet((pending??st.setpoint)+k)}});
+arc.addEventListener('pointerup',()=>{if(!drag)return;drag=false;if(pending!=null&&pending!==displayTarget())nudgeSet(pending,true);else{pending=null;render()}});
+arc.addEventListener('keydown',e=>{const k={ArrowUp:1,ArrowRight:1,ArrowDown:-1,ArrowLeft:-1}[e.key];if(k&&st){e.preventDefault();nudgeSet((pending??displayTarget())+k)}});
 
 async function poll(once){
   if(!busy&&!drag){

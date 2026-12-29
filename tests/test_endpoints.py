@@ -61,7 +61,10 @@ def client(tmp_path):
 def test_status_serves_cache(client):
     r = client.get("/api/status")
     assert r.status_code == 200
-    assert r.json() == CANNED
+    status = r.json()
+    assert status.pop("holds")["ceiling"] == 20
+    assert status.pop("start_target") == 22
+    assert status == CANNED
 
 
 def test_history_shape_and_active_setpoint(client):
@@ -101,3 +104,26 @@ def test_fan_validation(client):
 def test_mode_validation(client):
     assert client.post("/api/mode", json={"mode": 99}).status_code == 400
     assert client.post("/api/mode", json={"mode": 3}).status_code == 200
+
+
+def test_shared_holds(client, monkeypatch):
+    from holds import LONDON
+    from datetime import datetime
+    now = datetime(2026, 12, 29, 11, tzinfo=LONDON).timestamp()
+    monkeypatch.setattr(d.time, "time", lambda: now)
+    assert client.post("/api/power", json={"on": False, "hold": True}).json()["holds"]["power"] is False
+    assert client.post("/api/power", json={"on": True}).status_code == 409
+    assert client.post("/api/setpoint", json={"temp": 15, "hold": True}).status_code == 400
+    client.post("/api/setpoint", json={"temp": 21, "hold": True}).raise_for_status()
+    h = client.get("/api/status").json()["holds"]
+    assert h["power"] is False and h["temp"] == 21
+    h = client.post("/api/cancel", json={"key": "power"}).json()["holds"]
+    assert h["power"] is None and h["temp"] == 21
+    assert client.ctrl.calls == [("power", False), ("setpoint", 21)]
+    assert client.post("/api/cooling", json={"floor": 12}).status_code == 400
+    assert client.post("/api/cooling", json={"floor": 24}).json()["holds"]["floor"] == 24
+    assert client.post("/api/cooling", json={"floor": None}).json()["holds"]["floor"] is None
+    assert client.post("/api/heating", json={"ceiling": 99}).status_code == 400
+    assert client.post("/api/heating", json={"ceiling": None}).json()["holds"]["ceiling"] is None
+    assert client.post("/api/prevention", json={"enabled": True}).json()["holds"]["prevent"] is True
+    assert client.post("/api/prevention", json={"enabled": False}).json()["holds"]["prevent"] is False

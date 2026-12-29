@@ -27,6 +27,7 @@ Browser (phone/laptop)  ──HTTP──►  daikin_server.py  ──BLE──�
 | File | Purpose |
 |------|---------|
 | `daikin_server.py` | The web server + BLE bridge. This is the thing you run. |
+| `holds.py` | Shared power and temperature holds, morning preferences and correction limits. |
 | `brc1h_spike.py`   | A read-only connectivity tester. Use it once to scan for units and complete pairing, and any time you need to debug the BLE link. |
 | `madoka_protocol.py` | Shared BLE protocol: constants + pure encode/decode helpers, used by both scripts. |
 | `requirements.txt` | Python dependencies. |
@@ -73,6 +74,18 @@ temperature.
 
 > On macOS, BLE devices are identified by a CoreBluetooth UUID, not a MAC address,
 > so the "address" you pass will look like `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`.
+
+## Local preview without Bluetooth
+
+With the runtime dependencies installed, run `python3 preview.py` and open
+[the simulator](http://127.0.0.1:18773/). It binds only to loopback, uses an
+in-memory database and never creates a Bluetooth controller. Restart to reset.
+
+Choose **Simulate heating at 23°C** while off, then again after switching on
+from the office page. Try **Jump to switch-off** to end the daytime hold and **Next
+morning at 23°C** to test an external start. The demo checks every second.
+The chart uses sample data and real elapsed time. Only the hold rules use the
+simulated London clock.
 
 ## Running the server
 
@@ -135,6 +148,39 @@ multiple viewers don't each trigger a Bluetooth read.
 The pages live in `web/src/` (two pages plus shared CSS and JS). After editing
 them, run `python3 web/build.py` to regenerate `web/dist/`, which the server
 serves, and commit both.
+
+## Shared controls
+
+The office page stores choices in the history database. Everyone sees the same
+holds, even after closing the page or restarting the server. Times use Europe/London.
+
+- **Prevent automatic starts** is on by default. Unless someone has turned
+  the unit on from this page, the next poll turns it off. This includes wall
+  controls and a unit already running when the server starts. The controller
+  cannot tell who issued a change. Turn this preference off under **Office
+  settings** to allow external starts when no power hold is active.
+- Power changes default to 6 pm. Evening changes default to one hour
+  or midnight, whichever comes first. An on hold ends by switching off. An off hold expires without
+  turning anything on. Pending shutdown retries for up to six hours after expiry.
+- Choose **Change** beside the switch-off time to set 15, 30, 60 or 120
+  minutes from now, or enter an exact London time. The latest switch-off is
+  midnight (00:00). Use the power switch to stop early. This changes only
+  the current on hold. `POST /api/timer` accepts `{"minutes":30}` or `{"at":"15:45"}`.
+- **Heating limit** defaults to 20°C at all hours. It lowers higher Heat
+  setpoints and leaves lower ones alone. **Minimum cooling target** defaults
+  to 22°C and raises lower targets in Cool mode. Neither applies in Auto.
+  Cool Vibes sends mode commands only on explicit request. A manual
+  temperature takes priority until its own timer expires, even above the limit.
+  It never starts the unit. Mode and fan changes are one-off.
+- The poller checks every ten seconds. Repeated automatic writes for the same
+  setting are limited to one per minute and three per ten minutes. Shutdown has
+  a separate budget. Keep other thermostat automations disabled during use.
+
+The page sends `hold: true` with `POST /api/power` and `POST /api/setpoint`.
+One-off API writes conflicting with a hold or start prevention return HTTP 409.
+`GET /api/status` includes `holds` and `start_target`. POST JSON to `/api/cancel`
+with `{"key":"power"}` or `{"key":"temp"}`, `/api/heating` with `{"ceiling":20}`
+`/api/cooling` with `{"floor":22}` (null disables either limit), and `/api/prevention` with `{"enabled":true}` or false.
 
 ## Stopping safely
 

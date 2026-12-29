@@ -1,0 +1,46 @@
+<style>
+.demo{font-size:13px;margin-bottom:12px;padding:12px 16px;background:#143f40;color:#effffb;border-radius:18px}
+.demo summary{cursor:pointer;font-weight:600;color:#96f2ca}
+.demo time{float:right;font-weight:400;color:white}
+.demo p{margin:8px 0;color:#c5e6e0}
+.demo div{display:flex;flex-wrap:wrap;gap:6px}
+.demo button{border:1px solid #50817d;background:#235452;border-radius:10px;padding:7px 10px;font-weight:500}
+.demo button:hover{background:#37716d}
+.demo output:not(:empty){display:block;margin-top:10px}
+</style>
+<details class="demo" open>
+  <summary>Local simulation <time id="demoClock"></time></summary>
+  <p>Try an outside change. Jump to switch-off skips to your timer or 6 pm. No real AC is connected.</p>
+  <div>
+    <button data-sim="reset">Simulate heating at 23°C</button>
+    <button data-sim="close">Jump to switch-off</button>
+    <button data-sim="morning">Next morning at 23°C</button>
+  </div>
+  <output id="outcome" aria-live="polite"></output>
+</details>
+<script>
+async function demoClockUpdate(action){
+  const res=await (action?fetch('/demo/'+action,{method:'POST'}):fetch('/demo'));
+  const data=await res.json();
+  document.getElementById('demoClock').textContent=data.time;
+  if(!action)return;
+  const out=document.getElementById('outcome');
+  out.textContent=action==='close'?'Checking the switch-off timer…':'External heating started at 23°C. Checking office settings…';
+  await new Promise(resolve=>setTimeout(resolve,1500));
+  await poll(true);
+  if(!st?.connected){out.textContent='Simulator disconnected.';return}
+  const h=st.holds;
+  if(action==='close')out.textContent=st.power_on?'The unit is still on.':'The unit is off.';
+  else if(!st.power_on)out.textContent='The unit tried to start at 23°C. Cool Vibes switched it off.';
+  else if(h.desired_power===false||st.start_target!=null&&st.setpoint!==st.start_target)
+    out.textContent='Waiting to retry. Repeated changes are rate limited.';
+  else if(st.setpoint!==23)out.textContent='Heating changed from 23°C to '+st.setpoint+'°C to match '+(h.temp!=null?'your target.':'the heating limit.');
+  else out.textContent='Your settings allow heating at 23°C.';
+}
+document.querySelectorAll('[data-sim]').forEach(b=>b.onclick=async()=>{
+  const buttons=document.querySelectorAll('[data-sim]');
+  buttons.forEach(el=>el.disabled=true);
+  try{await demoClockUpdate(b.dataset.sim)}finally{buttons.forEach(el=>el.disabled=false)}
+});
+demoClockUpdate();setInterval(()=>demoClockUpdate(),10000);
+</script>
