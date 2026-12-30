@@ -108,7 +108,19 @@ svg{display:block}
 h1{font:600 26px/1.2 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:-.02em;margin:0 4px 4px}
 .device{color:var(--ink2);font-size:13px;margin:0 4px 18px;min-height:19px}
 .ranges{margin-bottom:16px;display:inline-flex;align-self:flex-start}
-.ranges button{padding:7px 14px}
+.ranges{flex-wrap:wrap}
+.ranges button{padding:8px clamp(5px,1.8vw,14px)}
+#custom{background:var(--card);border-radius:16px;padding:14px;margin-bottom:12px}
+.fields{display:flex;align-items:end;gap:10px;flex-wrap:wrap}
+.fields label{display:grid;gap:6px;font-size:13px;color:var(--ink2)}
+.fields input,.fields button{border:none;border-radius:9px;padding:8px;font:inherit;background:var(--well);color:var(--ink);min-height:38px}
+.fields button{background:var(--link);color:var(--chip);font-size:14px;padding-inline:16px}
+.note,#message{font-size:13px;color:var(--ink2);margin:10px 0 0}
+#message{margin:0 4px 14px}
+#message.error{color:var(--danger)}
+#marker{position:absolute;width:1px;background:var(--ink3);pointer-events:none}
+#marker i{position:absolute;left:-5px;width:11px;height:11px;border-radius:50%;border:2px solid var(--card);background:var(--chart-room)}
+#marker #targetDot{background:var(--chart-target)}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px}
 .stat{background:var(--card);border-radius:18px;padding:14px 16px;box-shadow:inset 0 0 0 1px var(--card-edge),0 1px 3px rgba(0,0,0,.06)}
 .stat .k{font-size:12px;font-weight:500;color:var(--ink2)}
@@ -131,7 +143,19 @@ h1{font:600 26px/1.2 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-
   <div class="device" id="device"></div>
   <div class="opts ranges" id="ranges">
     <button data-h="1">1h</button><button data-h="6">6h</button><button data-h="24" class="on">24h</button><button data-h="72">3 days</button><button data-h="168">7 days</button>
+    <button id="choose" aria-expanded="false" aria-controls="custom">Custom</button>
   </div>
+  <form id="custom" hidden>
+    <div class="fields">
+      <label>From<input type="date" id="from" required></label>
+      <label>Start time<input type="time" id="startTime"></label>
+      <label>To<input type="date" id="to"></label>
+      <label>End time<input type="time" id="endTime"></label>
+      <button>Apply</button>
+    </div>
+    <p class="note">London time · Leave To blank for one day. Times are optional. Up to 31 days.</p>
+  </form>
+  <div role="status" id="message"></div>
   <div class="stats">
     <div class="stat"><div class="k">Average room</div><div class="v" id="avg">–</div></div>
     <div class="stat"><div class="k">Room range</div><div class="v" id="range">–</div></div>
@@ -139,9 +163,9 @@ h1{font:600 26px/1.2 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-
     <div class="stat"><div class="k">Mostly</div><div class="v" id="topmode">–</div></div>
   </div>
   <section class="card chartcard" style="margin-top:0">
-    <div class="chead"><div class="legend"><span class="k room"></span>Room <span class="k target"></span>Target <span class="k runk"></span>Running</div></div>
-    <div class="plot"><canvas id="chart" class="chart" style="height:340px"></canvas><div class="tip" id="tip"></div></div>
-    <div class="empty" id="empty">Collecting data, check back in a minute.</div>
+    <div class="chead"><div class="legend"><span class="k room"></span>Room (15 min avg) <span class="k target"></span>Target <span class="k runk"></span>Running</div></div>
+    <div class="plot"><canvas id="chart" class="chart" style="height:340px"></canvas><div id="marker" hidden><i id="roomDot"></i><i id="targetDot"></i></div><div class="tip" id="tip"></div></div>
+    <div class="empty" id="empty">Not enough readings in this range.</div>
     <div class="modekey" id="modekey"></div>
   </section>
 </div>
@@ -154,7 +178,12 @@ const cssVar=n=>getComputedStyle(document.documentElement).getPropertyValue(n).t
 // The server API. A preview build swaps in window.AIRCON_API with canned data.
 const API=window.AIRCON_API||{
   async status(){const r=await fetch('/api/status');return r.json()},
-  async history(hours){const r=await fetch('/api/history?hours='+hours);return r.json()},
+  async history(range,signal){
+    const params=new URLSearchParams(typeof range==='number'?{hours:range}:range);
+    const r=await fetch('/api/history?'+params,{signal});
+    if(!r.ok)throw new Error(r.status===400?(await r.json()).detail:'Could not load history. Try again.');
+    return r.json();
+  },
   async post(path,body){
     const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!r.ok)throw new Error((await r.text())||r.statusText);
@@ -167,7 +196,7 @@ const FAN_NAME={0:'Auto',1:'Low',2:'Low-Med',3:'Medium',4:'Med-High',5:'High'};
 const MODE_COLOR={3:['#0a6cdc','#5ab0ff'],4:['#d4520c','#ff9d5c'],2:['#7038d6','#b994ff'],0:['#4a5568','#c3ccd8'],1:['#08806f','#4fd8c2'],5:['#4a5568','#c3ccd8']};
 
 // The controller reports whole degrees, so the raw room series flickers between
-// neighbours. Charts draw a 15-minute centred average (rs); tooltips show the raw value.
+// neighbours. Charts draw a 15-minute centred average (rs); tooltips show both.
 function parseHistory(j){
   const d=j.t.map((ts,i)=>({t:ts*1000,room:j.room[i],sp:j.sp[i],power:j.power[i],mode:j.mode[i],fan:j.fan[i]})).filter(x=>x.room!=null);
   const half=7.5*60*1000;let a=0,b=0,sum=0;
@@ -189,8 +218,9 @@ function runs(data,t0,key){
 }
 
 const GAP=10*60*1000;   // a hole longer than this (server down) breaks the lines
-const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-const hhmm=d=>`${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+const londonFormat=options=>new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/London',...options});
+const clockLabel=londonFormat({hour:'2-digit',minute:'2-digit'});
+const dateLabel=londonFormat({day:'numeric',month:'short'});
 
 // Room temperature (solid) and target (dashed, only while running) over time,
 // with off periods shaded. `compact` is the homepage version: fewer labels,
@@ -223,16 +253,21 @@ function drawChart(cv,data,opt={}){
     g.strokeStyle=C.grid;g.beginPath();g.moveTo(x0,y);g.lineTo(x1,y);g.stroke();
     g.fillStyle=C.label;g.textAlign='right';g.fillText(v+'°',x0-6,y)}
 
-  // x ticks on clock-aligned local times
-  const spanMin=(t1-t0)/60000;
-  const stepMin=opt.compact?(spanMin<=360?60:360):spanMin<=90?15:spanMin<=180?30:spanMin<=540?60:spanMin<=1080?180:spanMin<=2160?360:spanMin<=4800?720:1440;
-  const start=new Date(t0);start.setHours(0,0,0,0);g.textAlign='center';g.textBaseline='alphabetic';let prevDay=null;
-  for(let k=0;;k++){const td=new Date(start);td.setMinutes(k*stepMin);const tk=td.getTime();if(tk>t1)break;if(tk<t0)continue;
+  // Space labels for the available width, including on narrow phones.
+  const minutes=(t1-t0)/60000;
+  const minimum=minutes/Math.max(2,Math.floor((x1-x0)/56));
+  const step=[1,2,5,10,15,30,60,120,180,360,720,1440,2880,4320,7200,10080,20160].find(n=>n>=minimum)||43200;
+  const stride=step*60000;
+  g.textAlign='center';g.textBaseline='alphabetic';
+  let prevDay=null;
+  for(let tk=Math.ceil(t0/stride)*stride;tk<=t1;tk+=stride){
     const x=Math.round(X(tk))+.5;g.strokeStyle=C.grid;g.beginPath();g.moveTo(x,y0);g.lineTo(x,y1);g.stroke();
-    const tx=Math.min(Math.max(x,x0+16),x1-16);g.fillStyle=C.label;
-    g.fillText(stepMin>=1440?`${td.getDate()} ${MON[td.getMonth()]}`:hhmm(td),tx,y1+14);
-    if(!opt.compact&&stepMin<1440&&td.getDate()!==prevDay)g.fillText(`${td.getDate()} ${MON[td.getMonth()]}`,tx,y1+27);
-    prevDay=td.getDate()}
+    const tx=Math.min(Math.max(x,x0+16),x1-16),day=dateLabel.format(tk);
+    g.fillStyle=C.label;
+    g.fillText(step>=1440?day:clockLabel.format(tk),tx,y1+14);
+    if(!opt.compact&&step<1440&&day!==prevDay)g.fillText(day,tx,y1+27);
+    prevDay=day;
+  }
 
   // mode strip: what the unit was doing, coloured by mode, empty while off
   if(strip){const sy=H-strip-2;
@@ -257,19 +292,16 @@ function drawChart(cv,data,opt={}){
     const area=new Path2D(line);area.lineTo(sg[sg.length-1][0],y1);area.lineTo(sg[0][0],y1);area.closePath();
     g.fillStyle=grad;g.fill(area);g.stroke(line)}
 
-  // hover crosshair
-  if(opt.hover!=null){const d=data[opt.hover],x=X(d.t);
-    g.strokeStyle=C.label;g.lineWidth=1;g.beginPath();g.moveTo(x+.5,y0);g.lineTo(x+.5,y1);g.stroke();
-    const dot=(v,c)=>{g.fillStyle=c;g.beginPath();g.arc(x,Y(v),4,0,7);g.fill();g.strokeStyle=cssVar('--card')||'#fff';g.lineWidth=2;g.stroke()};
-    if(d.power&&d.sp!=null)dot(d.sp,C.target);dot(d.rs,C.room)}
-  return {X,t0,t1,x0,x1};
+  return {X,Y,t0,t1,x0,x1,y0,y1};
 }
 
-let hours=24,DATA=[],geo=null,hover=null;
+let range=24,DATA=[],geo=null,hover=null,pending=null,start,end;
+const stamp=londonFormat({day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',timeZoneName:'short'});
+$('from').value=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/London'}).format(new Date());
 $('modekey').innerHTML='Bar under the chart shows the mode while running: '+[[3,'Cool'],[4,'Heat'],[2,'Auto'],[0,'Fan'],[1,'Dry']].map(([id,n])=>`<span><i style="background:${MODE_COLOR[id][isDark()?1:0]}"></i>${n}</span>`).join('');
 
 function stats(){
-  const t0=Date.now()-hours*3600e3, d=DATA.filter(x=>x.t>=t0);
+  const d=DATA;
   if(d.length<2){for(const id of ['avg','range','ontime','topmode'])$(id).textContent='–';return}
   let sum=0,lo=Infinity,hi=-Infinity,onMs=0,span=0;const byMode={};
   for(let i=0;i<d.length;i++){const x=d[i];sum+=x.room;lo=Math.min(lo,x.room);hi=Math.max(hi,x.room);
@@ -280,15 +312,54 @@ function stats(){
   const top=Object.entries(byMode).sort((a,b)=>b[1]-a[1])[0];
   $('topmode').textContent=top?MODE_NAME[top[0]]:'Off';
 }
-function draw(){geo=drawChart($('chart'),DATA,{empty:$('empty'),span:hours*3600e3,end:Date.now(),hover})}
-async function load(){
-  try{const j=await API.history(hours);const i=j.info||{};
-    $('device').textContent=i.model?`Daikin ${i.model} · controller ${i.controller_version||'?'} · comms ${i.comm_version||'?'}`:'';
-    DATA=parseHistory(j)}catch(e){DATA=[]}
-  hover=null;$('tip').style.display='none';stats();draw();
+function draw(){
+  onLeave();
+  geo=drawChart($('chart'),DATA,{empty:$('empty'),span:end-start,end});
 }
-$('ranges').onclick=e=>{const b=e.target.closest('button');if(!b)return;hours=+b.dataset.h;
-  document.querySelectorAll('#ranges button').forEach(x=>x.classList.toggle('on',x===b));load()};
+async function load(next=range){
+  pending?.abort();
+  const request=pending=new AbortController();
+  const message=$('message');
+  message.className='';
+  message.textContent='Loading history…';
+  try{
+    const j=await API.history(next,request.signal);
+    if(request.signal.aborted)return;
+    const i=j.info||{};
+    $('device').textContent=i.model?`Daikin ${i.model} · controller ${i.controller_version||'?'} · comms ${i.comm_version||'?'}`:'';
+    DATA=parseHistory(j);
+    start=j.start*1000;
+    end=j.end*1000;
+    range=next;
+    for(const button of document.querySelectorAll('#ranges button')){
+      const selected=button.id==='choose'?typeof range==='object':+button.dataset.h===range;
+      button.classList.toggle('on',selected);
+      button.setAttribute('aria-pressed',selected);
+    }
+    stats();
+    draw();
+    message.textContent=stamp.format(start)+' – '+stamp.format(end);
+  }catch(e){
+    if(request.signal.aborted)return;
+    message.className='error';
+    message.textContent=e.message+(geo?' Showing previous range.':'');
+  }finally{
+    if(pending===request)pending=null;
+  }
+}
+$('ranges').onclick=e=>{
+  const b=e.target.closest('button');
+  if(!b)return;
+  $('custom').hidden=b.id!=='choose'||!$('custom').hidden;
+  $('choose').setAttribute('aria-expanded',!$('custom').hidden);
+  if(b.dataset.h)load(+b.dataset.h);
+};
+$('custom').onsubmit=e=>{
+  e.preventDefault();
+  const day=$('from').value;
+  const withTime=(date,time)=>time?date+'T'+time:date;
+  load({start:withTime(day,$('startTime').value),end:withTime($('to').value||day,$('endTime').value)});
+};
 
 const cv=$('chart'),tip=$('tip');
 function onMove(e){
@@ -298,17 +369,29 @@ function onMove(e){
   let lo=0,hi=DATA.length-1;while(hi-lo>1){const m=(lo+hi)>>1;if(DATA[m].t<t)lo=m;else hi=m}
   const i=Math.abs(DATA[lo].t-t)<Math.abs(DATA[hi].t-t)?lo:hi,d=DATA[i];
   if(Math.abs(d.t-t)>GAP){onLeave();return}
-  if(i!==hover){hover=i;draw()}
-  const dt=new Date(d.t);
-  tip.innerHTML=`<b>${hhmm(dt)}</b> <span class="muted">${dt.getDate()} ${MON[dt.getMonth()]}</span><br>Room <b>${d.room}°</b>`+
+  if(i===hover)return;
+  hover=i;
+  // Move only the cursor. The week of samples stays on the canvas.
+  const marker=$('marker'),px=geo.X(d.t);
+  marker.hidden=false;
+  marker.style.left=px+'px';
+  marker.style.top=geo.y0+'px';
+  marker.style.height=(geo.y1-geo.y0)+'px';
+  const dotY=value=>(geo.Y(value)-geo.y0-5.5)+'px';
+  $('roomDot').style.top=dotY(d.rs);
+  $('targetDot').hidden=!d.power||d.sp==null;
+  $('targetDot').style.top=dotY(d.sp);
+  tip.innerHTML=`<b>${stamp.format(d.t)}</b><br>Room reading <b>${d.room}°C</b><br>15 min average <b>${d.rs.toFixed(1)}°C</b>`+
     (d.power?`<br>Target <b>${d.sp}°</b><br><span class="muted">${MODE_NAME[d.mode]||'?'} · ${FAN_NAME[d.fan]||'?'} fan</span>`:'<br><span class="muted">Off</span>');
-  tip.style.display='block';const px=geo.X(d.t),w=tip.offsetWidth;
-  tip.style.left=(px+14+w>r.width?px-14-w:px+14)+'px';
+  tip.style.display='block';const w=tip.offsetWidth;
+  tip.style.left=Math.max(0,px+14+w>r.width?px-14-w:px+14)+'px';
 }
-function onLeave(){if(hover!=null){hover=null;draw()}tip.style.display='none'}
-cv.addEventListener('pointermove',onMove);cv.addEventListener('pointerdown',onMove);cv.addEventListener('pointerleave',onLeave);
+function onLeave(){hover=null;$('marker').hidden=true;tip.style.display='none'}
+cv.addEventListener('pointermove',onMove);cv.addEventListener('pointerdown',onMove);
+cv.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')onLeave()});
+addEventListener('pointerdown',e=>{if(e.target!==cv)onLeave()});
 addEventListener('resize',draw);dark.addEventListener('change',draw);
-load();setInterval(load,5*60*1000);
+load();setInterval(()=>{if(!pending&&typeof range==='number'&&$('custom').hidden)load()},5*60*1000);
 </script>
 </body>
 </html>

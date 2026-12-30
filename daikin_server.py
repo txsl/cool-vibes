@@ -40,10 +40,11 @@ import os
 import socket
 import sqlite3
 import time
-from typing import Literal
-
-from holds import Holds
+from datetime import datetime, timedelta
 from logging.handlers import TimedRotatingFileHandler
+from typing import Literal, Optional
+
+from holds import Holds, LONDON
 
 from madoka_protocol import (
     SERVICE_UUID, NOTIFY_CHAR, WRITE_CHAR, MAX_CHUNK_SIZE, CHUNK_DATA_LEN,
@@ -365,11 +366,11 @@ class HistoryStore:
         return {"model": row[0], "model_aux": row[1],
                 "controller_version": row[2], "comm_version": row[3]}
 
-    def query_since(self, since_ts: int) -> list:
+    def query_since(self, since_ts: int, until_ts: int = 2**63 - 1) -> list:
         return self.db.execute(
             "SELECT ts, power, mode, cooling_setpoint, heating_setpoint, "
             "room_temp, outdoor_temp, fan, filter_dirty FROM samples "
-            "WHERE ts >= ? ORDER BY ts", (since_ts,)).fetchall()
+            "WHERE ts >= ? AND ts < ? ORDER BY ts", (since_ts, until_ts)).fetchall()
 
     def close(self):
         self.db.close()
@@ -417,10 +418,12 @@ async def run_poller(controller: "Controller", store: "HistoryStore", holds, loc
 # ----------------------------------------------------------------------------
 def build_app(controller: "Controller", store: "HistoryStore", *, clock=None, page=None):
     from fastapi import FastAPI, HTTPException
+    from fastapi.middleware.gzip import GZipMiddleware
     from fastapi.responses import HTMLResponse, JSONResponse
     from pydantic import BaseModel
 
     app = FastAPI(title="Office Aircon")
+    app.add_middleware(GZipMiddleware, minimum_size=4096, compresslevel=1)
 
     clock = clock or (lambda: time.time())
     holds = app.state.holds = Holds(store.db)
@@ -534,11 +537,36 @@ def build_app(controller: "Controller", store: "HistoryStore", *, clock=None, pa
             holds.attempts["power"].clear()
             return snapshot(controller.latest)
 
+    def boundary(value: str, *, end=False):
+        # Dates include the whole London day. Explicit times use [start, end).
+        try:
+            fmt = "%Y-%m-%d" if len(value) == 10 else "%Y-%m-%dT%H:%M"
+            local = datetime.strptime(value, fmt)
+            if end and len(value) == 10:
+                local += timedelta(days=1)
+            ts = int(local.replace(tzinfo=LONDON).timestamp())
+            if datetime.fromtimestamp(ts, LONDON).replace(tzinfo=None) != local:
+                raise ValueError  # spring clock change
+            return local, ts
+        except (ValueError, OverflowError, OSError):
+            raise HTTPException(400, "Choose a valid London date and time.")
+
     @app.get("/api/history")
-    async def history(hours: float = 24.0):
-        since = int(time.time() - hours * 3600)
+    async def history(hours: float = 24.0, start: Optional[str] = None, end: Optional[str] = None):
+        if start is not None or end is not None:
+            if not start or not end:
+                raise HTTPException(400, "Choose both dates.")
+            first, since = boundary(start)
+            last, until = boundary(end, end=True)
+            if until <= since:
+                raise HTTPException(400, "End must be after start.")
+            if last - first > timedelta(days=31):
+                raise HTTPException(400, "Choose up to 31 days.")
+        else:
+            until = int(time.time()) + 1
+            since = until - int(hours * 3600)
         t, room, sp, power, mode_, fan, filt = [], [], [], [], [], [], []
-        for ts, pw, md, cool, heat, rt, outdoor, fn, fd in store.query_since(since):
+        for ts, pw, md, cool, heat, rt, outdoor, fn, fd in store.query_since(since, until):
             t.append(ts)
             room.append(rt)
             sp.append(heat if md == MODE_HEAT else cool)  # active-mode setpoint
@@ -546,7 +574,7 @@ def build_app(controller: "Controller", store: "HistoryStore", *, clock=None, pa
             mode_.append(md)
             fan.append(fn)
             filt.append(fd)
-        return JSONResponse({"info": store.get_device_info(), "t": t, "room": room,
+        return JSONResponse({"start": since, "end": until, "info": store.get_device_info(), "t": t, "room": room,
                              "sp": sp, "power": power, "mode": mode_, "fan": fan, "filter": filt})
 
     @app.post("/api/power")

@@ -169,3 +169,41 @@ def test_cancel_during_bluetooth_discovery_sends_no_power_packet(tmp_path):
         controller.client.write_gatt_char.assert_not_awaited()
     finally:
         store.close()
+
+
+def test_history_london_afternoon(client):
+    # 13:00 London is 12:00 UTC in July.
+    from datetime import datetime, timezone
+    first = int(datetime(2026, 7, 1, 12, tzinfo=timezone.utc).timestamp())
+    end = first + 5 * 3600
+    for ts in (first-1, first, end-1, end):
+        client.store.insert_sample(ts, CANNED)
+    data = client.get("/api/history?start=2026-07-01T13:00&end=2026-07-01T18:00").json()
+    assert (data["start"], data["end"]) == (first, end)
+    assert data["t"] == [first, end-1]
+
+
+@pytest.mark.parametrize("day,hours", [("2026-03-29", 23), ("2026-10-25", 25)])
+def test_history_whole_day(client, day, hours):
+    data = client.get("/api/history", params={"start": day, "end": day}).json()
+    assert data["end"] - data["start"] == hours * 3600
+    assert data["t"] == []
+
+
+@pytest.mark.parametrize("query", [
+    "start=2026-07-01", "start=2026-07-01&end=2026-06-30",
+    "start=2026-03-29T01:30&end=2026-03-29",
+    "start=2026-01-01&end=2026-02-01", "start=invalid&end=2026-01-01",
+    "start=2026-01-01&end=2026-02-01T00:01",
+])
+def test_invalid_history_range(client, query):
+    assert client.get("/api/history?" + query).status_code == 400
+
+
+def test_history_compressed_without_losing_readings(client):
+    now = int(time.time())
+    times = list(range(now - 86400, now, 60))
+    client.store.db.executemany("INSERT INTO samples(ts,room_temp) VALUES (?,21)", [(t,) for t in times])
+    response = client.get("/api/history?hours=168", headers={"Accept-Encoding": "gzip"})
+    assert response.headers["content-encoding"] == "gzip"
+    assert response.json()["t"] == times

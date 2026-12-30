@@ -204,7 +204,12 @@ const cssVar=n=>getComputedStyle(document.documentElement).getPropertyValue(n).t
 // The server API. A preview build swaps in window.AIRCON_API with canned data.
 const API=window.AIRCON_API||{
   async status(){const r=await fetch('/api/status');return r.json()},
-  async history(hours){const r=await fetch('/api/history?hours='+hours);return r.json()},
+  async history(range,signal){
+    const params=new URLSearchParams(typeof range==='number'?{hours:range}:range);
+    const r=await fetch('/api/history?'+params,{signal});
+    if(!r.ok)throw new Error(r.status===400?(await r.json()).detail:'Could not load history. Try again.');
+    return r.json();
+  },
   async post(path,body){
     const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!r.ok)throw new Error((await r.text())||r.statusText);
@@ -217,7 +222,7 @@ const FAN_NAME={0:'Auto',1:'Low',2:'Low-Med',3:'Medium',4:'Med-High',5:'High'};
 const MODE_COLOR={3:['#0a6cdc','#5ab0ff'],4:['#d4520c','#ff9d5c'],2:['#7038d6','#b994ff'],0:['#4a5568','#c3ccd8'],1:['#08806f','#4fd8c2'],5:['#4a5568','#c3ccd8']};
 
 // The controller reports whole degrees, so the raw room series flickers between
-// neighbours. Charts draw a 15-minute centred average (rs); tooltips show the raw value.
+// neighbours. Charts draw a 15-minute centred average (rs); tooltips show both.
 function parseHistory(j){
   const d=j.t.map((ts,i)=>({t:ts*1000,room:j.room[i],sp:j.sp[i],power:j.power[i],mode:j.mode[i],fan:j.fan[i]})).filter(x=>x.room!=null);
   const half=7.5*60*1000;let a=0,b=0,sum=0;
@@ -239,8 +244,9 @@ function runs(data,t0,key){
 }
 
 const GAP=10*60*1000;   // a hole longer than this (server down) breaks the lines
-const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-const hhmm=d=>`${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+const londonFormat=options=>new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/London',...options});
+const clockLabel=londonFormat({hour:'2-digit',minute:'2-digit'});
+const dateLabel=londonFormat({day:'numeric',month:'short'});
 
 // Room temperature (solid) and target (dashed, only while running) over time,
 // with off periods shaded. `compact` is the homepage version: fewer labels,
@@ -273,16 +279,21 @@ function drawChart(cv,data,opt={}){
     g.strokeStyle=C.grid;g.beginPath();g.moveTo(x0,y);g.lineTo(x1,y);g.stroke();
     g.fillStyle=C.label;g.textAlign='right';g.fillText(v+'°',x0-6,y)}
 
-  // x ticks on clock-aligned local times
-  const spanMin=(t1-t0)/60000;
-  const stepMin=opt.compact?(spanMin<=360?60:360):spanMin<=90?15:spanMin<=180?30:spanMin<=540?60:spanMin<=1080?180:spanMin<=2160?360:spanMin<=4800?720:1440;
-  const start=new Date(t0);start.setHours(0,0,0,0);g.textAlign='center';g.textBaseline='alphabetic';let prevDay=null;
-  for(let k=0;;k++){const td=new Date(start);td.setMinutes(k*stepMin);const tk=td.getTime();if(tk>t1)break;if(tk<t0)continue;
+  // Space labels for the available width, including on narrow phones.
+  const minutes=(t1-t0)/60000;
+  const minimum=minutes/Math.max(2,Math.floor((x1-x0)/56));
+  const step=[1,2,5,10,15,30,60,120,180,360,720,1440,2880,4320,7200,10080,20160].find(n=>n>=minimum)||43200;
+  const stride=step*60000;
+  g.textAlign='center';g.textBaseline='alphabetic';
+  let prevDay=null;
+  for(let tk=Math.ceil(t0/stride)*stride;tk<=t1;tk+=stride){
     const x=Math.round(X(tk))+.5;g.strokeStyle=C.grid;g.beginPath();g.moveTo(x,y0);g.lineTo(x,y1);g.stroke();
-    const tx=Math.min(Math.max(x,x0+16),x1-16);g.fillStyle=C.label;
-    g.fillText(stepMin>=1440?`${td.getDate()} ${MON[td.getMonth()]}`:hhmm(td),tx,y1+14);
-    if(!opt.compact&&stepMin<1440&&td.getDate()!==prevDay)g.fillText(`${td.getDate()} ${MON[td.getMonth()]}`,tx,y1+27);
-    prevDay=td.getDate()}
+    const tx=Math.min(Math.max(x,x0+16),x1-16),day=dateLabel.format(tk);
+    g.fillStyle=C.label;
+    g.fillText(step>=1440?day:clockLabel.format(tk),tx,y1+14);
+    if(!opt.compact&&step<1440&&day!==prevDay)g.fillText(day,tx,y1+27);
+    prevDay=day;
+  }
 
   // mode strip: what the unit was doing, coloured by mode, empty while off
   if(strip){const sy=H-strip-2;
@@ -307,12 +318,7 @@ function drawChart(cv,data,opt={}){
     const area=new Path2D(line);area.lineTo(sg[sg.length-1][0],y1);area.lineTo(sg[0][0],y1);area.closePath();
     g.fillStyle=grad;g.fill(area);g.stroke(line)}
 
-  // hover crosshair
-  if(opt.hover!=null){const d=data[opt.hover],x=X(d.t);
-    g.strokeStyle=C.label;g.lineWidth=1;g.beginPath();g.moveTo(x+.5,y0);g.lineTo(x+.5,y1);g.stroke();
-    const dot=(v,c)=>{g.fillStyle=c;g.beginPath();g.arc(x,Y(v),4,0,7);g.fill();g.strokeStyle=cssVar('--card')||'#fff';g.lineWidth=2;g.stroke()};
-    if(d.power&&d.sp!=null)dot(d.sp,C.target);dot(d.rs,C.room)}
-  return {X,t0,t1,x0,x1};
+  return {X,Y,t0,t1,x0,x1,y0,y1};
 }
 
 const MODES=[

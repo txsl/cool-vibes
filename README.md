@@ -142,7 +142,13 @@ the last 24 hours.
 A background poller logs status to SQLite, and a **`/history`** page (linked from
 the control page) charts room temperature, the target setpoint and the mode
 while running over the last 1h / 6h / 24h / 3d / 7d, with summary stats and a
-hover readout. Status shown to web clients comes from the poller's cache, so
+hover readout. Choose **Custom** for one London date or a range up to 31 days.
+Leave times blank for whole days. A specific end time is exclusive. When the
+clocks go back, an ambiguous input time means its first occurrence.
+The controller reports whole degrees. The room line is a centred 15-minute
+average of available readings within the range. Hover or tap to see both.
+
+Status shown to web clients comes from the poller's cache, so
 multiple viewers don't each trigger a Bluetooth read.
 
 The pages live in `web/src/` (two pages plus shared CSS and JS). After editing
